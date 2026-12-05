@@ -1,0 +1,38 @@
+# Same as config.yaml plus Redis, for multi-instance budget propagation tests.
+# Use with: LITELLM_CONFIG=config.multi.yaml docker compose --profile multi up -d --wait
+# LiteLLM dev/test config. Dev credentials only — never use in a real deployment.
+# Intentionally NOT set: budget_duration, max_internal_user_budget, any default
+# user params that reset spend (design doc section 3).
+model_list:
+  - model_name: fake-small
+    litellm_params:
+      model: openai/fake-small
+      api_base: http://fakellm:9000/v1
+      api_key: fake
+      input_cost_per_token: 0.000001
+      output_cost_per_token: 0.000002
+    model_info:
+      input_cost_per_token: 0.000001
+      output_cost_per_token: 0.000002
+      max_input_tokens: 16000
+      max_output_tokens: 4000
+  - model_name: fake-pro
+    litellm_params:
+      model: openai/fake-pro
+      api_base: http://fakellm:9000/v1
+      api_key: fake
+      input_cost_per_token: 0.00001
+      output_cost_per_token: 0.00003
+    model_info:
+      input_cost_per_token: 0.00001
+      output_cost_per_token: 0.00003
+      max_input_tokens: 128000
+      max_output_tokens: 8000
+
+router_settings:
+  redis_host: redis
+  redis_port: 6379
+
+general_settings:
+  master_key: sk-dev-master-1234
+  database_url: os.environ/DATABASE_URL
