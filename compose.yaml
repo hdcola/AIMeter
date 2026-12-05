@@ -1,0 +1,84 @@
+# AIMeter dev/test environment. See docs/dev-environment.md. Dev credentials only.
+name: aimeter-dev
+
+x-litellm: &litellm
+  image: ghcr.io/berriai/litellm:v1.108.2
+  command: ["--config", "/app/config.yaml", "--port", "4000"]
+  environment:
+    DATABASE_URL: postgresql://litellm:litellm@postgres-litellm:5432/litellm
+    STORE_MODEL_IN_DB: "False"
+  volumes:
+    - ./dev/litellm/${LITELLM_CONFIG:-config.yaml}:/app/config.yaml:ro
+  depends_on:
+    postgres-litellm: {condition: service_healthy}
+    fakellm: {condition: service_healthy}
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:4000/health/liveliness').status==200 else 1)"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+    start_period: 40s
+
+services:
+  litellm:
+    <<: *litellm
+    ports: ["${LITELLM_PORT:-4000}:4000"]
+
+  fakellm:
+    build: ./dev/fakellm
+    ports: ["${FAKELLM_PORT:-9000}:9000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:9000/health').status==200 else 1)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  postgres-litellm:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm
+      POSTGRES_DB: litellm
+    volumes: [pg-litellm:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  postgres-aimeter:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: aimeter
+      POSTGRES_PASSWORD: aimeter
+      POSTGRES_DB: aimeter
+    ports: ["${AIMETER_PG_PORT:-5432}:5432"]
+    volumes: [pg-aimeter:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aimeter -d aimeter"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # --- optional: multi-instance propagation tests (profile "multi") ---
+  redis:
+    profiles: [multi]
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  litellm-2:
+    <<: *litellm
+    profiles: [multi]
+    ports: ["${LITELLM2_PORT:-4001}:4000"]
+    depends_on:
+      postgres-litellm: {condition: service_healthy}
+      fakellm: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+volumes:
+  pg-litellm:
+  pg-aimeter:
