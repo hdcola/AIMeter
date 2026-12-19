@@ -79,7 +79,7 @@ LiteLLM 没有"余额"字段，只有预算模型。映射如下：
 | 用户 | LiteLLM 用户（`/user/new`），角色 `internal_user_viewer`（**只有使用权限，无管理权限**，见 4.1），`user_id` 与 AIMeter 用户一一对应 |
 | 用户登录凭据 | **不复用 LiteLLM**：邮箱密码由 AIMeter 自建（见 4.7），LiteLLM 侧不设 `password` |
 | 用户 API key | Virtual Key（`/key/generate`，绑定 `user_id`） |
-| 额度上限 | `max_budget`（用户级）。= 周期起始 `spend` + 钱包可用额度 − `safety_reserve`，由 AIMeter 重算并下发（见 4.8） |
+| 额度上限 | `max_budget`（用户级）。= 周期起始 `spend` + 钱包可用额度 − `safety_reserve`（用户级动态保留额，见 4.4），由 AIMeter 重算并下发（见 4.8） |
 | 累计消费 | `spend`（用户级，**不重置**，LiteLLM 自动累加，是只增的终身计数器） |
 | 币种 | 全部为**美元（USD）**，界面显示 `$`；AIMeter 的钱包、账单与 LiteLLM 的 `spend`/`max_budget` 使用同一币种，无汇率换算（LiteLLM 的 `spend` 币种由模型单价决定，预期为 USD，M0 核实） |
 | **余额（钱包）** | `limit − spend`，其中 `limit = 周期起始 spend + 周期起始钱包 + 当期充值`；钱包只有一类，不过期、滚存 |
@@ -95,8 +95,8 @@ LiteLLM 没有"余额"字段，只有预算模型。映射如下：
 
 ### 4.1 开户
 1. AIMeter 创建用户记录（邮箱、角色、状态 `invited`），并生成一次性"设置密码"链接，由管理员转交用户（v1 不发邮件，见 4.7）。
-2. 调 `POST /user/new`：`user_id`（取 AIMeter `users.id`）、`user_email`、`user_role=internal_user_viewer`、`max_budget=0`（钱包为 0，尚未开通，处于停服态）、`budget_duration` 留空、`max_parallel_requests=2`（见 4.4）、`auto_create_key=false`；**不传 `password`**。
-3. 调 `POST /key/generate`：绑定 `user_id`，**key 自身不设 `max_budget`**（避免与用户余额双重限制不一致），并用 `allowed_routes` 限制该 key 只能访问模型调用路由（取值待 M0 核实）；返回给用户一次（之后只显示后四位），同时把 key 的标识记入 `user_keys` 表（见第 7 节）。
+2. 调 `POST /user/new`：`user_id`（取 AIMeter `users.id`）、`user_email`、`user_role=internal_user_viewer`、`max_budget=0`（钱包为 0，尚未开通，处于停服态）、`budget_duration` 留空、`auto_create_key=false`；**不传 `password`**（**不再依赖用户级 `max_parallel_requests`**，POC-04 实测其在 `v1.108.2` 单实例无 Redis 下不生效）。
+3. 调 `POST /key/generate`：绑定 `user_id`，**key 自身不设 `max_budget`**（避免与用户余额双重限制不一致），**显式设置 key 级 `max_parallel_requests`**（默认取系统配置 `max_parallel_requests`，POC-04b 实测单 key 级严格生效，HTTP 429），并用 `allowed_routes` 限制该 key 只能访问模型调用路由（POC-05 实测 `["llm_api_routes"]`）；返回给用户一次（之后只显示后四位），同时把 key 的标识与并发上限记入 `user_keys` 表（见第 7 节），并按 4.4 重算用户级 `safety_reserve`。
 
 **权限原则**：AIMeter 创建的用户**只有使用权限，没有管理权限**。依据规范中的角色说明：`internal_user` 可以创建、删除自己的 key，`internal_user_viewer` 只能查看自己的 key 和花费；因此开户使用 `internal_user_viewer`。key 一律由 AIMeter 用 master key 代用户创建（4.6），用户不需要也不应当自己创建 key。该用户没有设置 LiteLLM 密码，无法登录其 `/ui`。以上行为（该角色的 key 能否正常调用模型、能否被拒绝调用 `/key/generate`）纳入 M0 验证。
 4. 创建首个 `billing_cycles` 记录（`spend_start` = 开户时读取的 LiteLLM `spend`，`wallet_start = 0`，未开通）。首次充值达到最低月费后开通服务（见 4.8）。
@@ -128,8 +128,13 @@ LiteLLM 没有"余额"字段，只有预算模型。映射如下：
 1. **自动层（LiteLLM 原生）**：`spend >= max_budget` 即拒绝请求，主防线，无需 AIMeter 介入。
 2. **主动层（AIMeter 对账任务）**：定时（如每分钟）分页扫描 `GET /user/list`（含 `spend`、`max_budget`），**只处理 `users` 表中存在的用户，其余 LiteLLM 用户一律忽略、不修改**，对每个被管理用户按周期记录和实时 `spend` 计算剩余额度；未开通、剩余 ≤ `safety_reserve`、`manual_hold`、或 `spend < spend_start`（见 4.8 异常处理）时写停服态，并写审计、发通知；已开通且剩余 > `safety_reserve` 但处于停服态时（例如充值后）重算恢复。目的：处理预算字段被意外改动、并发超支后的收敛、欠费通知。
 3. **防透支（尽量压低，非绝对）**：LiteLLM 在请求**完成后**才记账，并发请求可能小幅越过上限，仅靠预算无法做到绝对零透支。措施：
-   - **并发限制：每用户 `max_parallel_requests = 2`**。不单独设置 `max_tokens` 上限：单个请求的输出以各模型自身的最大输出 token（LiteLLM 模型元数据 `max_output_tokens`）为上界。
-   - `safety_reserve = 并发上限 × 单个请求最坏成本`（并发 2 即 2 倍）。开放哪些模型以 LiteLLM 为准，最坏成本由 LiteLLM 的模型元数据自动计算（`GET /model_group/info`，见 4.9）：单个请求最坏成本 = `max_input_tokens × input_cost_per_token + max_output_tokens × output_cost_per_token`，取所有开放模型的最大值。下发给 LiteLLM 的 `max_budget = limit − safety_reserve`，把保留额留给在途请求，使并发超支落在真实余额之内。保留额仍在钱包里、月底只按实际用量结算，**不会损失**；界面显示"可用余额 = 余额 − safety_reserve"。
+   - **并发限制（POC-04 / POC-04b 实测结论）**：LiteLLM `v1.108.2` 单实例无 Redis 下，**用户级 `max_parallel_requests` 不生效**（POC-04：2 key × 2 = 4 并发全部放行 HTTP 200），但**单 key 级 `max_parallel_requests` 严格生效**（POC-04b：超限立即返回 HTTP 429 `Rate limit exceeded for api_key`）。因此 AIMeter **允许多 key 且不限数量**，每个 key 创建时必须显式设置 key 级 `max_parallel_requests`（默认取系统配置 `max_parallel_requests`），不再依赖用户级并发上限。不单独设置 `max_tokens` 上限：单个请求的输出以各模型自身的最大输出 token（LiteLLM 模型元数据 `max_output_tokens`）为上界。
+   - **用户级动态保留额**：`safety_reserve = sum(用户有效 key 的 max_parallel_requests) × 单个请求最坏成本`。开放哪些模型以 LiteLLM 为准，最坏成本由 LiteLLM 的模型元数据自动计算（`GET /model_group/info`，见 4.9）：单个请求最坏成本 = `max_input_tokens × input_cost_per_token + max_output_tokens × output_cost_per_token`，取所有开放模型的最大值。下发给 LiteLLM 的 `max_budget = limit − safety_reserve`，把保留额留给在途请求，使并发超支落在真实余额之内。保留额仍在钱包里、月底只按实际用量结算，**不会损失**；界面显示"可用余额 = 余额 − safety_reserve"，并提示**保留额随有效 key 数量与每 key 并发上限动态变化**。
+   - **key 变更与防竞态顺序**：创建、删除、轮换 key 以及对账任务时，均在用户锁（`pg_advisory_xact_lock` / 行锁）内重算 `safety_reserve` 并同步更新用户 `max_budget`：
+     - **新建 key**：先按「包含新 key `max_parallel_requests`」重算并**调低**用户 `max_budget` 写入 LiteLLM（确认生效），再创建/放行新 key，避免新 key 在旧的高上限窗口内并发超支；若钱包剩余不足新的 `safety_reserve`，则写停服态或拒绝开通新 key（按界面提示）。
+     - **删除 key**：先删除/吊销 LiteLLM 侧 key，再重算并上调用户 `max_budget`。
+     - **轮换 key**：若新旧 key 存在短暂共存窗口，保留额须覆盖共存期全部有效 key 的并发上限之和，待旧 key 删除后再收敛。
+     - **对账任务**：定期按用户有效 key 集合核对 `safety_reserve` 与已下发的 `max_budget`，防止漂移。
    - v1 暂不设置 `rpm_limit`、`tpm_limit`（见 4.9）；若 M0 测得 `spend` 记账延迟较大，再启用以缩小并发窗口。
    - 若仍超出（`charge` 大于 钱包 + 当期充值），**不向用户追缴、钱包不记负数**：超出部分计入 `billing_cycles.overdraft`，由平台承担，触发告警，作为调整 `safety_reserve`/限流的依据。
    - 更严格的实时校验（pre-call 钩子，在请求前按 AIMeter 余额拒绝）作为 v2 可选加固。
@@ -145,10 +150,10 @@ LiteLLM 没有"余额"字段，只有预算模型。映射如下：
 - v2：接入 Stripe 等，回调验签后走同一流程。
 
 ### 4.6 自服务界面
-- 概览：钱包余额与可用余额；本月已用；本月最低月费与**预计月底扣费**（`max(已用, 最低月费)`）；服务状态（正常/已停服，停服时给出原因：余额不足最低月费 / 余额耗尽 / 手动停服）。
+- 概览：钱包余额与可用余额（并提示 `safety_reserve` 随有效 key 数量与每 key 并发上限动态变化）；本月已用；本月最低月费与**预计月底扣费**（`max(已用, 最低月费)`）；服务状态（正常/已停服，停服时给出原因：余额不足最低月费 / 余额耗尽 / 手动停服）。
 - 月度账单：每月用量、最低月费、实际扣费、期末余额。
 - 用量：月度柱状图 + 按模型拆分表，可切换月份。
-- Key 管理：查看 key 后四位、新建/轮换/删除 key（由 AIMeter 用 master key 调 `/key/generate`、`/key/update`、`/key/delete` 代为操作，且只允许操作 `user_keys` 中属于自己的 key）。
+- Key 管理：查看 key 后四位、新建/轮换/删除 key（允许多 key 且不限数量；由 AIMeter 用 master key 或受限管理 key 调 `/key/generate`、`/key/update`、`/key/delete` 代为操作，且只允许操作 `user_keys` 中属于自己的 key）。创建/轮换页面明确提示：**每新增一个有效 key，防超支保留额 `safety_reserve` 会按其并发上限相应增加，可用余额会随之减少（钱包总额不变）**。
 - 充值记录：账本列表。
 
 ### 4.7 用户认证（自建邮箱密码）
@@ -282,16 +287,16 @@ LiteLLM 每个用户只有一个 `max_budget`、一个 `spend`。我们让 `spen
 | `billing_timezone` | 结算时区（IANA 名称，如 `Asia/Shanghai`、`UTC`）。决定周期边界、月度聚合和提醒的"距月底天数"。**修改后从下一个周期起生效**，避免打乱进行中的周期 | 待配置 |
 | `default_min_fee` | 全局默认最低月费，可被 `users.min_fee` 覆盖 | 由管理员配置 |
 | `default_rpm_limit` / `default_tpm_limit` | 每用户每分钟请求数 / token 数上限（可选的额外防护） | v1 不设置（留空） |
-| `max_parallel_requests` | 每用户并发上限 | 2 |
+| `max_parallel_requests` | 单个 key 的默认并发上限（创建 key 时显式下发至 key 级，POC-04b 实测生效；不依赖用户级） | 2 |
 | `safety_reserve_mode` | `auto`：按 LiteLLM 模型元数据自动计算；`fixed`：管理员指定固定金额 | 默认 `auto` |
 | `reminder_days_before_end` | 月底前提醒的时间点（距月底天数） | `[7, 1]` |
 
 **开放模型以 LiteLLM 为准**：AIMeter 不单独维护模型列表，用户可用的模型就是 LiteLLM 中配置并开放给该用户的模型。
 
-**`safety_reserve` 自动计算（`auto`）**：后端定时（如每天，以及启动时）调用 `GET /model_group/info`，读取各模型组的 `max_input_tokens`、`max_output_tokens`、`input_cost_per_token`、`output_cost_per_token`，按 4.4 公式取最大值并乘以并发上限，得到全局 `safety_reserve`。注意：
-- 不设 `max_tokens_cap`，输出按各模型的 `max_output_tokens` 计，最大输出很长的模型同样会抬高最坏成本。超长上下文模型也会使最坏成本很大（整个上下文窗口按输入计价），可能让保留额远高于实际常见请求。此时可改用 `fixed` 模式，或缩小开放模型范围；因残余超支会记入 `overdraft`，可按实际观测调整。
+**`safety_reserve` 自动计算（`auto`）**：后端定时（如每天，以及启动时）调用 `GET /model_group/info`，读取各模型组的 `max_input_tokens`、`max_output_tokens`、`input_cost_per_token`、`output_cost_per_token`，按 4.4 公式取最大值作为**单请求最坏成本**；每个用户的 `safety_reserve` = `sum(该用户有效 key 的 max_parallel_requests) × 单请求最坏成本`。注意：
+- 不设 `max_tokens_cap`，输出按各模型的 `max_output_tokens` 计，最大输出很长的模型同样会抬高最坏成本。超长上下文模型也会使最坏成本很大（整个上下文窗口按输入计价），且在多 key 场景下会按有效 key 并发上限之和线性放大。此时可改用 `fixed` 模式，或缩小开放模型范围；因残余超支会记入 `overdraft`，可按实际观测调整。
 - 推理 token、缓存读写、分级定价（`tiered_pricing`）可能使实际成本高于线性估算，上线后以 `overdraft` 为依据校准。
-- 模型列表或价格变化时 `safety_reserve` 随之变化，下发的 `max_budget` 在下次重算时生效。
+- 模型列表或价格变化时，或用户有效 key 集合/并发上限变化时，`safety_reserve` 随之变化；下发的 `max_budget` 按 4.4 规则重算并同步生效。
 
 **时区与 LiteLLM 的差异**：`/user/daily/activity` 的 `timezone` 参数是整数分钟偏移，不是时区名。若配置了有夏令时的时区，同一个月内偏移可能变化，需分段查询；建议配置无夏令时的时区。`timezone` 参数的确切语义纳入 M0 验证。
 
@@ -436,8 +441,8 @@ export LITELLM_MASTER_KEY="sk-your-strong-secret"
 
 | 风险 | 说明 | 应对 |
 |---|---|---|
-| 并发超支 | spend 在请求完成后记账，高并发会小幅超出 `max_budget`，无法做到绝对零透支 | 每用户并发 2 + `safety_reserve`（按模型最大输入/输出计算）；对账任务收敛；残余超支由平台承担、记 `overdraft` 并告警（见 4.4）；v2 可加 pre-call 钩子 |
-| 用户级并发限制是否覆盖所有 key | `max_parallel_requests` 若只在 key 级生效，用户多发 key 即可绕过"并发 2"，保留额随之失效 | M0 验证用户级限制；若不生效，限制每用户 key 数量或改在网关层做限制 |
+| 并发超支 | spend 在请求完成后记账（POC-06 实测延迟 11–16s），高并发会小幅超出 `max_budget`，无法做到绝对零透支 | 每 key 显式设 `max_parallel_requests` + 动态 `safety_reserve = sum(有效 key 并发上限) × 最坏单请求成本`；先调低 `max_budget` 再放行新 key；对账任务收敛；残余超支由平台承担、记 `overdraft` 并告警（见 4.4）；v2 可加 pre-call 钩子 |
+| 用户级并发限制是否覆盖所有 key | **已实测（POC-04 / POC-04b）**：LiteLLM `v1.108.2` 单实例无 Redis 下用户级 `max_parallel_requests` 不生效，单 key 级严格生效（HTTP 429） | 已决定允许多 key 且不限数量，改用 key 级 `max_parallel_requests`，并按 `sum(有效 key 的 max_parallel_requests)` 放大用户 `safety_reserve`（见 4.4） |
 | 出现 AIMeter 之外创建的 key | 若用户角色权限过大，可能自行创建 key 并绕开 AIMeter 的管理 | 用户使用 `internal_user_viewer`、key 限制路由（`allowed_routes`）；对账时用 `GET /key/list` 核对 `user_keys`，发现未知 key 告警并由管理员手工处理；M0 验证角色与路由限制是否如预期 |
 | 用户级 `blocked` 未实现 | 规范标注 `[Not Implemented Yet]`，且 `/v2/user/info` 不返回 | 不使用；停服统一用 `max_budget ≤ spend`；M0 验证边界判定 |
 | BETA 接口变动 | `daily/activity` 标注 BETA | 锁定 LiteLLM 版本；封装适配层；升级前跑契约测试 |
@@ -452,7 +457,7 @@ export LITELLM_MASTER_KEY="sk-your-strong-secret"
 
 ## 10. 里程碑
 
-1. **M0 验证（1–2 天）**：起 LiteLLM 测试实例，验证预算超限拒绝、用户级预算对多 key、daily activity 返回结构；验证"`max_budget` 设为当前 `spend`"能否拒绝请求（`>=` 边界）、恢复后是否立即生效；验证受限管理 key（`allowed_routes`）能否替代 master key 完成后端所需的全部管理调用；验证不设 `budget_duration` 时 `spend` 只增不减、`/user/update` 调整 `max_budget` 不影响 `spend` 且立即生效；验证多实例下预算变更传播延迟（本项目不存在多实例，无需验证，POC-12 不执行）；验证用户级 `max_parallel_requests=2` 是否对该用户所有 key 生效；测量请求完成后 `spend` 的记账延迟（决定是否需要启用 `rpm_limit`/`tpm_limit`）；核对 `/model_group/info` 返回的 `max_input_tokens`/`max_output_tokens`/单价与实际开放模型一致，并估算 `safety_reserve` 的实际金额是否可接受；核实 LiteLLM `spend`/模型单价的币种（预期为 USD）；验证 `internal_user_viewer` 角色的用户：其 key 能正常调用模型、无法创建 key（`/key/generate` 被拒）、无法登录 `/ui`；验证 `allowed_routes` 的取值能把 key 限制在模型调用路由内；验证 `GET /key/list` 按 `user_id` 过滤并返回可用于去重的 key 标识。
+1. **M0 验证（1–2 天）**：起 LiteLLM 测试实例，验证预算超限拒绝、用户级预算对多 key、daily activity 返回结构；验证"`max_budget` 设为当前 `spend`"能否拒绝请求（`>=` 边界）、恢复后是否立即生效；验证受限管理 key（`allowed_routes`）能否替代 master key 完成后端所需的全部管理调用；验证不设 `budget_duration` 时 `spend` 只增不减、`/user/update` 调整 `max_budget` 不影响 `spend` 且立即生效；验证多实例下预算变更传播延迟（本项目不存在多实例，无需验证，POC-12 不执行）；验证用户级 `max_parallel_requests=2` 是否对该用户所有 key 生效（已实测 POC-04/04b：`v1.108.2` 单实例无 Redis 下用户级不生效、key 级 429 严格生效，已改用 key 级并发 + 按有效 key 并发之和计算 `safety_reserve`）；测量请求完成后 `spend` 的记账延迟（决定是否需要启用 `rpm_limit`/`tpm_limit`）；核对 `/model_group/info` 返回的 `max_input_tokens`/`max_output_tokens`/单价与实际开放模型一致，并估算 `safety_reserve` 的实际金额是否可接受；核实 LiteLLM `spend`/模型单价的币种（预期为 USD）；验证 `internal_user_viewer` 角色的用户：其 key 能正常调用模型、无法创建 key（`/key/generate` 被拒）、无法登录 `/ui`；验证 `allowed_routes` 的取值能把 key 限制在模型调用路由内；验证 `GET /key/list` 按 `user_id` 过滤并返回可用于去重的 key 标识。
 2. **M1 后端核心**：自建认证（登录、会话、邀请/重置密码）、开户（含首个周期记录）、余额、月度用量、手动充值（钱包）、周期记录与月底结算任务（含最低月费与开通门槛）、月底前站内提醒任务、系统配置、对账停服任务。
 3. **M2 AIMeter 前端（用户自服务界面）**：概览（余额、预计月底扣费）、用量图、key 管理、充值记录、月度账单。
 4. **M3 加固**：低余额阈值通知（站内）、审计、监控告警、限流。
@@ -463,7 +468,7 @@ export LITELLM_MASTER_KEY="sk-your-strong-secret"
 - ~~技术栈~~：后端已决定 FastAPI + PostgreSQL（仅支持 PostgreSQL，不支持 SQLite，见 2.1）。前端已决定 React（见 2.1，TypeScript、Vite 等配套为建议项）。
 - ~~用户认证方式~~：已决定自建邮箱密码（见 4.7）；**v1 不做邮件发送**：账号由管理员开户，邀请/重置通过管理员转交一次性链接，不开放自助注册。**不考虑 OIDC 登录**。**不增加邮件渠道，也不提供自助注册**。
 - ~~余额单位~~：已决定为美元（USD），界面以 `$` 显示，与 LiteLLM 同币种，不做汇率换算。
-- ~~是否允许小额透支~~：已决定**不允许**（钱包不记负数、不向用户追欠款）；因 LiteLLM 事后记账无法绝对杜绝，残余超支由平台承担（见 4.4）。已决定每用户并发限制为 2；开放模型以 LiteLLM 为准，`safety_reserve` 由 LiteLLM 模型元数据自动计算（见 4.4、4.9）；**不设 `max_tokens_cap`**（输出按各模型 `max_output_tokens` 计）；**v1 不设置 `rpm_limit`/`tpm_limit`**。
+- ~~是否允许小额透支~~：已决定**不允许**（钱包不记负数、不向用户追欠款）；因 LiteLLM 事后记账无法绝对杜绝，残余超支由平台承担（见 4.4）。已决定**允许多 key 且不限数量**，不再依赖用户级并发上限（POC-04/04b 已实测不生效），改为每个 key 创建时显式设置 key 级 `max_parallel_requests`（默认 2），并按 `sum(有效 key 的 max_parallel_requests) × 最坏单请求成本` 动态计算用户级 `safety_reserve`（开放模型以 LiteLLM 为准，元数据自动计算，见 4.4、4.9）；**不设 `max_tokens_cap`**（输出按各模型 `max_output_tokens` 计）；**v1 不设置 `rpm_limit`/`tpm_limit`**。
 - ~~结算时区~~：已决定放在系统配置 `billing_timezone`（见 4.9），具体取值待配置，建议无夏令时的时区。
 - ~~月底前提醒~~：已决定要提醒（v1 仅站内提醒，不发邮件），余额不足最低月费的用户下个月停服（见 4.8）。提醒时间点已确定为 `[7, 1]`；**不追加其他提醒渠道**（`notifications.channel` 字段保留，但不计划增加）。
 - ~~最低月费默认金额~~：已决定为系统配置项 `default_min_fee`（见 4.9），金额由管理员设置。
