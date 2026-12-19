@@ -53,7 +53,7 @@ AIMeter 前端 ──► AIMeter 后端 ─────────────�
 
 **PostgreSQL 使用约定（因只支持 PG，可直接使用其特性）**
 - 按用户串行化（4.8）：使用 `pg_advisory_xact_lock`（以用户 id 的哈希为键）或对 `users` 行 `SELECT ... FOR UPDATE`，在事务内完成"读周期记录 → 写 LiteLLM → 更新周期记录"。
-- 金额：钱包、充值、扣费等用 `NUMERIC(12,2)`（精确到分）；`spend_start`、`spend_end` 这类来自 LiteLLM 的浮点基线用 `NUMERIC(18,8)` 保存，避免浮点误差累积。
+- 金额：钱包、充值、扣费等用 `NUMERIC(12,2)`（精确到分）；`spend_start`、`spend_end` 这类来自 LiteLLM 的浮点基线用 `NUMERIC(18,8)` 保存，避免浮点误差累积；推送给 LiteLLM 的 `max_budget` 统一使用 `Decimal` `ROUND_DOWN` 向下取整到 6 位小数（micro-dollar），避免浮点误差导致 `spend >= max_budget` 边界误放行。
 - 时间：一律 `timestamptz`，以 UTC 存储，展示和周期计算时按 `billing_timezone` 转换。
 - 幂等：充值 `order_id`、`billing_cycles (user_id, month)`、`notifications` 都用唯一约束 + `INSERT ... ON CONFLICT` 实现。
 - 部署：AIMeter 使用独立的数据库和独立的数据库账号；若 LiteLLM 已有 PostgreSQL 服务器，可复用同一服务器但**不共用数据库**，也不直接读写 LiteLLM 的表，一律通过其 API。
@@ -100,6 +100,7 @@ LiteLLM 没有"余额"字段，只有预算模型。映射如下：
 
 **权限原则**：AIMeter 创建的用户**只有使用权限，没有管理权限**。依据规范中的角色说明：`internal_user` 可以创建、删除自己的 key，`internal_user_viewer` 只能查看自己的 key 和花费；因此开户使用 `internal_user_viewer`。key 一律由 AIMeter 用 master key 代用户创建（4.6），用户不需要也不应当自己创建 key。该用户没有设置 LiteLLM 密码，无法登录其 `/ui`。以上行为（该角色的 key 能否正常调用模型、能否被拒绝调用 `/key/generate`）纳入 M0 验证。
 4. 创建首个 `billing_cycles` 记录（`spend_start` = 开户时读取的 LiteLLM `spend`，`wallet_start = 0`，未开通）。首次充值达到最低月费后开通服务（见 4.8）。
+5. **中途失败补偿**：先落本地 `users` 记录再调 `/user/new` 与 `/key/generate`；若中途失败（如 `/user/new` 成功但 `/key/generate` 或写本地库失败），由幂等重试与对账任务回收孤儿 LiteLLM 用户并补齐或标记异常。
 
 ### 4.2 余额查询
 - 后端调 `GET /v2/user/info?user_id=...`，取 `spend`、`max_budget`。
@@ -146,14 +147,16 @@ LiteLLM 没有"余额"字段，只有预算模型。映射如下：
 ### 4.5 充值
 - v1：管理员后台手动充值（`POST /admin/users/{id}/topup`）。
 - 流程：写入充值账本（幂等，带 `order_id`）→ 在用户锁内（见 4.8）确定所属周期并重算 `max_budget` 写入 LiteLLM（同时即恢复服务）。
+- **金额精度与舍入**：推送给 LiteLLM 的 `max_budget` 统一使用 `Decimal` `ROUND_DOWN` 向下取整到 6 位小数（micro-dollar）；数据库账单基线（`spend_start`/`spend_end`）存 `NUMERIC(18,8)`，钱包余额/充值/扣费存 `NUMERIC(12,2)`。停服态直接下发当前 `spend`（POC-01 实测 `>=` 边界返回 HTTP 422）。
 - **幂等与一致性**：先写本地账本（状态 pending）→ 调 LiteLLM → 标记 applied；失败可由重试任务补偿。禁止"读后写"式累加：`max_budget` 一律由当期周期记录重算（`spend_start + wallet_start + topups_total − safety_reserve`，见 4.8），保证重试安全。充值进入钱包，不过期；钱包未达最低月费时，充值后重新判定开通条件。
+- **冲正/退款预留**：v1 在 `topups.status` 表结构中预留 `reversed` / `refunded` 状态枚举，暂不实现支付网关 webhook；后续接入 Stripe 拒付/退款时走同一重算流程。
 - v2：接入 Stripe 等，回调验签后走同一流程。
 
 ### 4.6 自服务界面
 - 概览：钱包余额与可用余额（并提示 `safety_reserve` 随有效 key 数量与每 key 并发上限动态变化）；本月已用；本月最低月费与**预计月底扣费**（`max(已用, 最低月费)`）；服务状态（正常/已停服，停服时给出原因：余额不足最低月费 / 余额耗尽 / 手动停服）。
 - 月度账单：每月用量、最低月费、实际扣费、期末余额。
 - 用量：月度柱状图 + 按模型拆分表，可切换月份。
-- Key 管理：查看 key 后四位、新建/轮换/删除 key（允许多 key 且不限数量；由 AIMeter 用 master key 或受限管理 key 调 `/key/generate`、`/key/update`、`/key/delete` 代为操作，且只允许操作 `user_keys` 中属于自己的 key）。创建/轮换页面明确提示：**每新增一个有效 key，防超支保留额 `safety_reserve` 会按其并发上限相应增加，可用余额会随之减少（钱包总额不变）**。
+- Key 管理：查看 key 后四位、新建/轮换/删除 key（允许多 key 且不限数量；由 AIMeter 用 master key 或受限管理 key 调 `/key/generate`、`/key/update`、`/key/delete` 代为操作，且只允许操作 `user_keys` 中属于自己的 key）。**key 轮换**（`POST /api/me/keys/{id}/rotate`）：v1 暂不依赖未实测的 `/key/regenerate`，改用「新建 key + 删除旧 key」两步流程；轮换重叠期全部有效 key 的并发上限之和均计入 `safety_reserve`。创建/轮换页面明确提示：**每新增一个有效 key，防超支保留额 `safety_reserve` 会按其并发上限相应增加，可用余额会随之减少（钱包总额不变）**。
 - 充值记录：账本列表。
 
 ### 4.7 用户认证（自建邮箱密码）
@@ -178,7 +181,7 @@ LiteLLM 没有"余额"字段，只有预算模型。映射如下：
 - 状态变更类请求做 CSRF 防护（SameSite + CSRF token）。
 
 **防暴力破解**
-- 登录接口按 IP + 邮箱双维度限流；连续失败 5 次后该账户临时锁定 15 分钟（指数退避）。
+- 登录接口按 `IP + email` 组合维度做指数退避限流（避免单纯按账号永久锁定被用于恶意锁号）；连续失败触发临时退避，并支持管理员手动解锁。
 - 登录失败统一返回"邮箱或密码错误"，不暴露邮箱是否存在。
 
 **角色**
@@ -320,7 +323,10 @@ LiteLLM 每个用户只有一个 `max_budget`、一个 `spend`。我们让 `spen
 | GET | `/api/me/usage/daily?month=YYYY-MM` | 某月按日明细（含模型拆分） |
 | GET | `/api/me/keys` | 我的 key 列表（脱敏） |
 | POST | `/api/me/keys` | 新建 key |
-| DELETE | `/api/me/keys/{id}` | 删除 key |
+| POST | `/api/me/keys/{id}/rotate` | 轮换 key（v1 采用新建 + 删除两步流程，重叠期计入 `safety_reserve`） |
+| DELETE | `/api/me/keys/{id}` | 删除 key（强校验 `user_id` 归属，防 IDOR） |
+| GET | `/api/me/sessions` | 当前用户的活跃会话列表 |
+| DELETE | `/api/me/sessions/{id}` | 吊销指定会话 |
 | GET | `/api/me/topups` | 充值记录 |
 | GET | `/api/me/statements` | 月度账单：用量、最低月费、实际扣费、期末余额 |
 | GET | `/api/me/notifications` | 站内提醒（月底前提醒、下月停服通知） |
@@ -334,7 +340,8 @@ LiteLLM 每个用户只有一个 `max_budget`、一个 `spend`。我们让 `spen
 | GET | `/admin/alerts` | 查看对账告警（未知 key、超支、`spend` 回退等） |
 | POST | `/admin/alerts/{id}/resolve` | 标记告警已处理 |
 | POST | `/admin/users` | 开户 |
-| POST | `/admin/users/{id}/topup` | 手动充值 |
+| POST | `/admin/users/{id}/topup` | 手动充值（需再次输入管理员密码） |
+| GET | `/admin/users/{id}/statements` | 管理员查看指定用户的月度账单 |
 | POST | `/admin/users/{id}/hold` / `unhold` | 手动停服/解除（`manual_hold`，通过预算实现，见 4.4） |
 
 所有 `/api/me/*` 的 `user_id` 取自登录会话（或令牌所属用户），**永不接受客户端传入**，防止越权。
@@ -369,11 +376,11 @@ sessions(id_hash PK, user_id, created_at, last_seen_at, expires_at, ip, user_age
 auth_tokens(token_hash PK, user_id, purpose[invite|reset], expires_at, used_at)
 api_tokens(id, user_id, name, token_hash UNIQUE, prefix, scopes[read], expires_at,
            last_used_at, last_used_ip, created_at, revoked_at)
-topups(id, user_id, order_id UNIQUE, amount, currency, status[pending|applied|failed],
+topups(id, user_id, order_id UNIQUE, amount, currency, status[pending|applied|failed|reversed|refunded],
        source[manual|stripe], cycle_month  -- 应用时在用户锁内确定, created_at, applied_at)
 monthly_usage(user_id, month, spend, prompt_tokens, completion_tokens,
               requests, breakdown_json, finalized_at,  PRIMARY KEY(user_id, month))
-audit_log(id, actor, action, target_user, detail_json, created_at)
+audit_log(id, actor, action, target_user, ref_type, ref_id, detail_json, created_at)
 user_keys(id, user_id, litellm_key_ref  -- LiteLLM 返回的 key 标识（哈希/id，M0 核实）, key_alias,
           created_at, revoked_at)
 alerts(id, type[unknown_key|overdraft|spend_regression|...], user_id, dedupe_key UNIQUE, detail_json,
@@ -382,6 +389,7 @@ billing_cycles(user_id, month, spend_start, spend_end, min_fee  -- 本周期快�
                min_fee_cycle  -- 按天折算后的保底额,
                activated_at  -- 空=本周期未开通, wallet_start, topups_total,
                usage, charge, wallet_end, overdraft, status[open|closed], closed_at,
+               synced_at, last_max_budget, last_sync_run_id,
                PRIMARY KEY(user_id, month))
 notifications(id, user_id, type[month_end_reminder|next_month_stopped|...],
               channel[in_app|email]  -- v1 仅 in_app, cycle_month,
@@ -398,10 +406,11 @@ LiteLLM 的 `max_budget` 是账本的投影：始终由当期 `billing_cycles` �
 
 - master key 仅存于后端环境变量/密钥管理，不入库、不下发（详见 8.1）。
 - 后端到 LiteLLM 走内网；LiteLLM 管理接口不对公网暴露，仅公开数据面（`/v1/*`）。
-- 所有 `/api/me/*` 做会话鉴权 + 用户隔离；管理接口独立角色。认证细节见 4.7（argon2id、服务端会话、登录限流）。
+- 所有 `/api/me/*` 做会话鉴权 + 用户隔离（如 `DELETE /api/me/keys/{id}` 强校验 `(id, user_id)` 归属，防 IDOR）；管理接口独立角色。认证细节见 4.7（argon2id、服务端会话、`IP + email` 指数退避限流）。
+- 管理员执行充值、调账等高危写操作时，要求再次输入管理员密码确认。
 - 新建 key 明文只返回一次；API 令牌同理，库中只存哈希。
 - API 令牌 v1 只读，不可访问 `/admin/*` 与任何写操作（见 4.7）。
-- 审计所有额度变更与停服动作。
+- 审计所有额度变更与停服动作（`audit_log` 通过 `ref_type`/`ref_id` 关联 `topups`/`billing_cycles` 等业务记录）。
 
 ### 8.1 Master key 说明与管理
 
@@ -453,7 +462,7 @@ export LITELLM_MASTER_KEY="sk-your-strong-secret"
 | 月度结算任务失败/延迟 | 任务未执行时，新周期的 `max_budget` 未更新：余额已耗尽的用户继续被拒；余额不足下月最低月费的用户仍可在窗口内用完旧上限内的额度（以其钱包余额为界） | 任务幂等、边界后立即运行、失败告警；可手动重跑 |
 | 结算读取 `spend` 的边界误差 | 在途请求的费用落入下一周期 | `spend` 不重置，总额不丢，仅月度归属微小偏移；接受并在文档中说明 |
 | 预算变更传播延迟 | 多实例且无 Redis 时，其他实例最多约 60 秒仍按旧预算拦截（来自 LiteLLM 自助文档）；**本项目不存在多实例，无需验证（POC-12 不执行）** | 若未来改为多实例部署，再部署 Redis 并重新验证 |
-| `spend` 是否被意外重置 | 方案依赖 `spend` 只增；若配置了 `budget_duration` 或默认用户参数会破坏 | 不设置 `budget_duration`、`max_internal_user_budget` 的周期；M0 验证；对账任务检测 `spend` 回退并告警 |
+| `spend` 是否被意外重置 | 方案依赖 `spend` 只增；若配置了会自动重置的预算参数会破坏 | **禁止配置任何会重置 `spend` 的默认用户预算参数**（如 `budget_duration`）；POC-03 已验证不传时 `spend` 只增不减；对账任务检测 `spend` 回退并告警 |
 
 ## 10. 里程碑
 
@@ -474,14 +483,14 @@ export LITELLM_MASTER_KEY="sk-your-strong-secret"
 - ~~最低月费默认金额~~：已决定为系统配置项 `default_min_fee`（见 4.9），金额由管理员设置。
 - ~~月中开通~~：已决定按天折算（见 4.8）。
 
-## 12. 评审待办（尚未处理）
+## 12. 评审待办（已全部拍板并落入正文，可进入 M1）
 
-来自一次独立评审，以下问题已确认但尚未写入正文设计：
+来自一次独立评审的 7 条待办已**全部拍板并落入正文设计**（2026-12-19 评审待办已清空，具备进入 M1 开发条件）：
 
-- 金额精度：LiteLLM 的 `max_budget`/`spend` 是浮点，下发时需统一舍入规则，并避免浮点误差影响 `spend >= max_budget` 的判定。
-- key 轮换：`/key/regenerate` 规范中存在，应补入 key 轮换与 API 表。
-- `billing_cycles` 增加同步状态字段（`synced_at`、最后下发的 `max_budget`、任务 run id）；`/user/new` 与 `/key/generate` 中途失败的补偿。
-- 钱包充值缺冲正/退款状态（Stripe 拒付）。
-- API 表缺：会话列表、管理员查看月度账单。
-- 安全：`DELETE /api/me/keys/{id}` 的归属校验（IDOR）与 key 数量上限；管理员充值/调整需二次验证；登录锁定可被用于恶意锁号；`audit_log` 与 `topups`/`billing_cycles` 的关联。
-- 风险表中 `max_internal_user_budget` 周期的表述在规范中无法核实，需重新措辞。
+- ~~金额精度~~（**已拍板，见 2.1 / 4.5**）：推送给 LiteLLM 的 `max_budget` 统一使用 `Decimal` `ROUND_DOWN` 向下取整到 6 位小数（micro-dollar）；数据库账单基线存 `NUMERIC(18,8)`，钱包余额存 `NUMERIC(12,2)`。已实测数据事实：POC-01 确认 `>=` 边界返回 HTTP 422（`0.0021 == 0.0021`）；POC-06 实测 LiteLLM 原样存储 `max_budget=0.0147000001`（vs `spend=0.0147` 放行 HTTP 200）；POC-09a/09b 聚合返回存在二进制浮点尾差（`0.0060999999999999995` vs `/v2/user/info` 的 `0.0061`）。
+- ~~key 轮换~~（**已拍板，见 4.6 / 5**）：v1 暂不依赖未实测的 `/key/regenerate`，改用「新建 + 删除」两步流程，对外暴露 `POST /api/me/keys/{id}/rotate`；轮换重叠期计入 `safety_reserve`。
+- ~~`billing_cycles` 同步状态字段与开户补偿~~（**已拍板，见 4.1 / 7**）：`billing_cycles` 增加 `synced_at`、`last_max_budget`、`last_sync_run_id`；开户中途失败产生的孤儿 LiteLLM 用户由幂等重试与对账任务回收。
+- ~~钱包充值冲正/退款状态~~（**已拍板，见 4.5 / 7**）：v1 表结构 `topups.status` 预留 `reversed` / `refunded` 状态枚举，暂不实现支付网关 webhook。
+- ~~API 表缺失接口~~（**已拍板，见 5**）：补入 `GET /api/me/sessions`、`DELETE /api/me/sessions/{id}`、`GET /admin/users/{id}/statements`。
+- ~~安全~~（**已拍板，见 4.4 / 4.7 / 5 / 7 / 8**）：`DELETE /api/me/keys/{id}` 强校验 `user_id` 归属（防 IDOR）；允许多 key 且不限数量，显式设置单 key `max_parallel_requests`，动态计算 `safety_reserve`（POC-04 / POC-04b）；管理员充值/调账要求再次输入管理员密码；登录防爆破改用 `IP + email` 指数退避限流 + 管理员解锁；`audit_log` 增加 `ref_type` / `ref_id` 字段关联业务记录。
+- ~~风险表 `max_internal_user_budget` 表述~~（**已拍板，见 9**）：去掉未证实的重置周期表述，统一改为「禁止配置任何会重置 `spend` 的默认用户预算参数」。
