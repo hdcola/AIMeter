@@ -96,33 +96,57 @@ docker compose ps
 5. **P1 安全增强（15 分钟）**：跑 **POC-11**。
 6. **POC-12（跳过 / 无需执行）**：项目采用单实例部署，不存在多实例，不启用 `--profile multi`。
 
-### 4.2 最小产出物
-1. 本文件 §4.3 实测记录表填满（含实测日期、结论、关键原始响应摘要或状态码）。
-2. 如需固化回归，可按 `dev/scripts/check-v4.sh` 风格（复用 `lib.sh` + `trap` 清理）将关键 P0 用例沉淀为独立脚本（**本计划阶段不要求先写脚本**）。
-3. 将实测结论（尤其是 `>=` 边界、`allowed_routes` 取值、`timezone` 符号、`/key/list` 去重标识、`/model_group/info` 字段与记账延迟）回写至 `docs/design.md` 与 `docs/dev-environment.md`。
+### 4.2 脚本使用与最小产出物
+已将 **POC-01 至 POC-11** 固化为可独立手动执行的可执行脚本（均复用 `dev/scripts/lib.sh`，默认 `trap` 自动清理临时 `test-poc-*` 用户，传 `KEEP_DATA=1` 可保留以便人工观察）：
 
-### 4.3 实测记录表模板
+```bash
+# 运行全部 POC-01..POC-11 并打印汇总表
+./dev/scripts/poc/run-all.sh all
+
+# 仅运行 P0 / P1 或指定项
+./dev/scripts/poc/run-all.sh p0
+./dev/scripts/poc/run-all.sh p1
+./dev/scripts/poc/run-all.sh 01 04 09
+
+# 单独运行某一项（支持 KEEP_DATA=1 跳过清理）
+KEEP_DATA=1 ./dev/scripts/poc/poc-09.sh
+```
+
+后续产出：将实测结论（尤其是 `POC-04` 并发控制兜底方案、`>=` 边界、`allowed_routes` 取值、`POC-09c` 需 Enterprise、`POC-06` 记账延迟 `11–16s` 等）回写至 `docs/design.md` 与 `docs/dev-environment.md`。
+
+### 4.3 实测记录表（LiteLLM `v1.108.2` 本地环境，2026-12-19）
 
 | ID | 优先级 | 状态 | 实测日期 | 关键实测结论（HTTP 码 / 字段 / 延迟） | 备注 / 后续动作 |
 |---|---|---|---|---|---|
-| POC-01 | P0 | `[ ]` 待测 | | | 记录 `>=` 或 `>` 及恢复延迟 |
-| POC-02 | P0 | `[ ]` 待测 | | | |
-| POC-03 | P0 | `[ ]` 待测 | | | |
-| POC-04 | P0 | `[ ]` 待测 | | | 记录拒绝还是排队、HTTP 码 |
-| POC-05 | P0 | `[ ]` 待测 | | | 记录 `allowed_routes` 实测取值 |
-| POC-06 | P1 | `[ ]` 待测 | | | 记录 min/p50/max 记账延迟与舍入行为 |
-| POC-07 | P1 | `[ ]` 待测 | | | 贴关键字段名与分页参数 |
-| POC-08 | P1 | `[ ]` 待测 | | | 记录过滤参数与去重字段名 |
-| POC-09a | P1 | `[ ]` 待测 | | `GET /user/daily/activity`（Beta） | 确认 `v1.108.2` 可用、`timezone` 符号、`include_current_utc_day`、分页字段、与 `spend` 差异 |
-| POC-09b | P1 | `[ ]` 待测 | | `GET /user/daily/activity/aggregated`（非 Beta） | 确认 `v1.108.2` 是否存在、无分页是否截断、`api_key_limit`、字段完整性 |
-| POC-09c | P1 | `[ ]` 待测 | | `GET /user/spend/report`（非 Beta） | 确认 `v1.108.2` 是否存在、按 `api_key`/模型字段、是否支持按日/时区、最终选型结论 |
-| POC-10 | P1 | `[ ]` 待测 | | | 核对 `fake-pro` 最坏成本 `$1.52` / 保留额 `$3.04` |
-| POC-11 | P1 | `[ ]` 待测 | | | 记录能否替代 master key |
+| POC-01 | P0 | `[x]` **PASS** | 2026-12-19 | `max_budget=0`、`spend==max_budget (0.0021)`、`spend>max_budget` 均返回 **HTTP 422**（`ExceededBudget`）；**边界判定为 `>=`**；上调 `max_budget=10` 后 **`delay=0s`** 恢复 HTTP 200；`/v2/user/info` 无 `blocked` 字段（`has_blocked=false`）。 | 通过（8/0）；`spend` 落库延迟 10s。 |
+| POC-02 | P0 | `[x]` **PASS** | 2026-12-19 | 用户级 `max_budget=0.0021`，key A 耗尽后，**key A 与 key B 均返回 HTTP 422**（`ExceededBudget`），最终 `spend=0.0021`。 | 通过（6/0）；用户级预算跨多 key 生效。 |
+| POC-03 | P0 | `[x]` **PASS** | 2026-12-19 | 不传 `budget_duration` 时 `budget_duration=null`、`budget_reset_at=null`；连续改 `max_budget`（`20 -> 0 -> 5 -> 50`）`spend` 始终保持 `0.0021`；再消费 `0.0003` 后单调累加至 `0.0024`。 | 通过（9/0）。 |
+| POC-04 | P0 | `[!]` **FAIL** | 2026-12-19 | `/user/list` 显示用户已存 `max_parallel_requests=2`（`/v2/user/info` 不返回该字段），但 2 个 key 各发 2 个 `[fake:delay=3000]`（共 4 并发）**全部 HTTP 200**，耗时 `3062–3066ms`（`rejected=0, queued_>=5s=0`）。 | **关键阻断发现**：`v1.108.2` 中用户级 `max_parallel_requests=2` 未拦截跨 key 4 并发；后续已补测 `POC-04b` 验证 key 级有效（见下行）。 |
+| POC-04b | P0（补测） | `[x]` **PASS** | 2026-12-19 | **场景 A**（单 key `max_parallel_requests=2`，4 并发）：2 个 **HTTP 200**（`3074–3092ms`）+ 2 个 **HTTP 429**（`81–82ms`，`total=3123ms`）。**场景 B**（2 key 各设 `max_parallel_requests=1`，共 4 并发）：每 key 1 个 **HTTP 200**（`3085ms`）+ 1 个 **HTTP 429**（`58–60ms`，`total=3121ms`）。报错：`Rate limit exceeded for api_key: <hash>. Limit type: max_parallel_requests. Current limit: <N>, Remaining: 0.` | **已决策并落入 `design.md`**：允许多 key 且不限数量，每个 key 显式设 key 级 `max_parallel_requests`，按 `sum(有效 key 并发上限) × 最坏单请求成本` 动态计算用户级 `safety_reserve`。 |
+| POC-05 | P0 | `[x]` **PASS**（1 WARN） | 2026-12-19 | `internal_user_viewer` 普通 key：chat HTTP 200；`/key/generate`、`/user/new`、`/user/update` 均 **HTTP 401**；`POST /login` 无密码 **HTTP 401**；**WARN**：普通 key 可读自身 `/v2/user/info`（HTTP 200）。加 `allowed_routes=["llm_api_routes"]` 后 chat HTTP 200，且 `/key/generate`、`/v2/user/info` 均 **HTTP 403**。 | 通过（10/0，1 WARN）；生产发用户 key 建议显式传 `allowed_routes=["llm_api_routes"]`。 |
+| POC-06 | P1 | `[x]` **PASS** | 2026-12-19 | 连续 5 次单请求记账延迟：**`min=11s / p50=15s / max=16s / avg=14.4s`**（总 `spend=0.0105`）；2 并发（`delay=2000ms`）累计准确 `0.0147`（`lag=12s`）；浮点边界 `max_budget=0.0147000001` vs `spend=0.0147` 原样存储并放行 HTTP 200。 | 通过（3/0）；记账延迟约 11–16s，结合 POC-04 需评估启用 `rpm_limit`/`tpm_limit`。 |
+| POC-07 | P1 | `[x]` **PASS** | 2026-12-19 | `GET /v2/user/info` 返回 19 个顶层字段（含 `spend`、`max_budget`、`user_role`、`budget_duration`、`budget_reset_at`、`rpm_limit`、`tpm_limit` 等，**无 `blocked`、`无 max_parallel_requests`**）；`GET /user/list?page=1&page_size=20` 返回 `page, page_size, total, total_pages, users`（条目含 `spend`、`max_budget`、`max_parallel_requests`、`model_spend`、`key_count`，无 `blocked`）。 | 通过（8/0）；可直接落地 DTO 与对账扫描。 |
+| POC-08 | P1 | `[x]` **PASS** | 2026-12-19 | `POST /key/generate` 返回 `token`（SHA-256 hash）；`GET /key/list?user_id=...` 精确过滤至 2 个 key（默认返回 `current_page, keys(hash 数组), total_count, total_pages`）；加 `return_full_object=true` 后 `.token` 与 `/key/generate` 一一对应。 | 通过（5/0）；`user_keys.litellm_key_ref` 可直接存 `token` hash。 |
+| POC-09a | P1 | `[x]` **PASS** | 2026-12-19 | `GET /user/daily/activity`（Beta）在 `v1.108.2` 返回 **HTTP 200**，含 `metadata` + `results[].{date, metrics, breakdown}`（`breakdown` 含 `api_keys, endpoints, entities, mcp_servers, model_groups, models, providers`）；`sum(metrics.spend)=0.0060999999999999995`（与 `/v2/user/info` `0.0061` 仅浮点误差）；接受 `timezone`（`0/-480/480` 均正常）和 `include_current_utc_day=true`（HTTP 200）。 | 可用；当日样本未跨 UTC 日界，跨日符号仍可在午夜前再抽检一次。 |
+| POC-09b | P1 | `[x]` **PASS** | 2026-12-19 | `GET /user/daily/activity/aggregated`（非 Beta 标签）在 `v1.108.2` **存在且返回 HTTP 200**，结构与 09a 完全一致（`page=1, total_pages=1, has_more=false, api_key_limit=100, total_api_keys=1`），`spend` 与 `breakdown.models` 完全一致。 | **推荐主选**：无分页开销且无 Beta 标签；需关注 `api_key_limit=100` 上限。 |
+| POC-09c | P1 | `[!]` **WARN** | 2026-12-19 | `GET /user/spend/report` 在 `v1.108.2` 返回 **HTTP 403**：`You must be a LiteLLM Enterprise user to use this feature`（需 `LITELLM_LICENSE`）。 | **不可用于开源版兜底**，已排除。 |
+| POC-10 | P1 | `[x]` **PASS** | 2026-12-19 | `GET /model_group/info` 返回 `data`，含 `fake-small`（最坏 `$0.024` / 保留额 `$0.048`）与 `fake-pro`（最坏 **`$1.52`** / 并发 2 保留额 **`$3.04`**），与配置完全一致。 | 通过（3/0）。 |
+| POC-11 | P1 | `[x]` **PASS** | 2026-12-19 | 使用 `proxy_admin` 用户 + `allowed_routes`（9 条路由）生成的受限 key：**全部 8 个授权管理接口 HTTP 200**（`POST /user/new`、`POST /user/update`、`GET /v2/user/info`、`GET /user/list`、`POST /key/generate`、`GET /key/list`、`GET /user/daily/activity`、`GET /model_group/info`），未授权的 `/v1/chat/completions` 与 `/user/delete` 均 **HTTP 403**。 | 通过（11/0）；降权方案可行（需在 `/user/daily/activity` 传 `start_date`/`end_date`，否则 HTTP 400）。 |
 | POC-12 | 不适用 | `[—]` 无需执行 | — | — | 项目采用单实例部署，不存在多实例，无需验证跨实例预算变更传播延迟 |
 
 ## 5. Go / No-Go 判定标准与关键风险
 
-### 5.1 判定标准
+### 5.1 判定标准与初步结论（2026-12-19 实测 & 已决策）
+
+**结论：Go（可进入 M1 开发；POC-04 兜底方案已拍板并落入 `docs/design.md`）**
+- **核心账本/停服/隔离主链路全部成立**：POC-01（`>=` 边界 422 拒绝、0s 恢复）、POC-02（用户级预算跨多 key）、POC-03（`spend` 单调只增、改预算不重置）、POC-05（`internal_user_viewer` + `allowed_routes=["llm_api_routes"]` 隔离）全部通过。
+- **POC-04 / POC-04b 已决策**：LiteLLM `v1.108.2` 单实例无 Redis 下用户级 `max_parallel_requests` 不生效，单 key 级严格生效（HTTP 429）。已拍板：**允许多 key 且不限数量**，每个 key 显式设置 `max_parallel_requests`，用户级 `safety_reserve = sum(有效 key 的 max_parallel_requests) × 最坏单请求成本`，并在新建/删除/轮换 key 及对账时重算同步 `max_budget`（先调低再放行新 key）。详见 `docs/design.md` §4.1、§4.4、§4.6、§4.9、§9。
+- **重要 P1 发现**：
+  - `POC-06`：异步记账延迟实测 **`11–16s`（avg `14.4s`）**，比单次快测的 3s 明显更长，并发窗口需重点考虑。
+  - `POC-09`：`GET /user/daily/activity/aggregated`（非 Beta 标签）在 `v1.108.2` 可用且字段完整，建议作为 Usage 主选；`GET /user/spend/report` 为 **Enterprise 专属（HTTP 403）**，不能作为开源版兜底。
+  - `POC-11`：受限管理 key（`proxy_admin` + `allowed_routes`）可替代 master key 完成全部 8 个管理调用并拒绝未授权路由（403）。
+
+判定标准：
 - **Go（可进入 M1 开发）**：
   - **POC-01 至 POC-05 全部通过**（或在失败项上已确认可落地的兜底方案并得到评审同意，如单用户限制 1 个 key）。
   - **POC-06 至 POC-10** 至少拿到实测数据与字段结构，不存在无法绕开的口径矛盾。
