@@ -191,11 +191,16 @@ LITELLM_CONFIG=config.multi.yaml docker compose --profile multi up -d --wait   #
 - 通过：输出恰好包含 `fake-small`、`fake-pro`。
 
 ### V4 端到端调用与计费精确
-- 操作：
-  1. `POST /user/new`：`user_id=test-v4`、`user_role=internal_user_viewer`、`max_budget=10`、`auto_create_key=false`。
-  2. `POST /key/generate`：`user_id=test-v4`，记下返回的 key。
+- 操作：直接运行独立脚本（复用 `dev/scripts/lib.sh`，支持通过 `LITELLM_URL`、`LITELLM_PORT`、`LITELLM_MASTER_KEY` 覆盖）：
+  ```bash
+  ./dev/scripts/check-v4.sh
+  ```
+  脚本内部流程：
+  1. `POST /user/new`：创建带时间戳的临时用户 `user_id=test-v4-<时间戳>`（`user_role=internal_user_viewer`、`max_budget=10`、`auto_create_key=false`），避免与历史测试用户冲突。
+  2. `POST /key/generate`：为该用户生成 virtual key。
   3. 用该 key 调 `fake-small`，内容 400 字符（`prompt_tokens=100`），带 `[fake:out=1000]`。
-  4. 轮询 `GET /v2/user/info?user_id=test-v4`（最长 30 秒，间隔 1 秒）直到 `spend > 0`。
+  4. 轮询 `GET /v2/user/info?user_id=$USER_ID`（最长 30 秒，间隔 1 秒）直到 `spend > 0`。
+  5. 退出时通过 `trap` 调用 `POST /user/delete` 清理测试用户及关联 key。
 - 通过：`spend` 等于 `100×0.000001 + 1000×0.000002 = 0.0021`（误差 < 1e-9）；`max_budget` 仍为 `10`。同时记录从请求完成到 `spend` 可见的**记账延迟**（设计 M0 项，输出到报告，不作为失败条件）。
 
 ### 待 POC 验证的项目（暂不列入验收）
@@ -234,7 +239,7 @@ V4  端到端调用与计费 ................ PASS
 | `daily/activity` 结构与 `timezone` 语义 | 待 POC |
 | `/model_group/info` 与 `safety_reserve` 估算 | 待 POC |
 | `internal_user_viewer` 权限；`/key/list` 过滤 | 待 POC |
-| 多实例预算变更传播延迟 | 待 POC，可用 `--profile multi`（第二个 LiteLLM + Redis） |
+| 多实例预算变更传播延迟 | 本项目不存在多实例，无需验证（POC-12 不执行） |
 | `allowed_routes` 取值、受限管理 key 替代 master key | 待 POC，结论回写设计文档 |
 
 ## 8. 日常使用约定
