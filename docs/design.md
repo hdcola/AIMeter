@@ -447,12 +447,12 @@ export LITELLM_MASTER_KEY="sk-your-strong-secret"
 | 时区与月边界 | `/user/daily/activity` 的 `timezone` 是整数分钟偏移（符号同 `getTimezoneOffset`），无法表达夏令时 | 统一结算时区（建议无夏令时的固定偏移）；自行计算月边界；固化已结束月份；结算周期用同一时区 |
 | 月度结算任务失败/延迟 | 任务未执行时，新周期的 `max_budget` 未更新：余额已耗尽的用户继续被拒；余额不足下月最低月费的用户仍可在窗口内用完旧上限内的额度（以其钱包余额为界） | 任务幂等、边界后立即运行、失败告警；可手动重跑 |
 | 结算读取 `spend` 的边界误差 | 在途请求的费用落入下一周期 | `spend` 不重置，总额不丢，仅月度归属微小偏移；接受并在文档中说明 |
-| 预算变更传播延迟 | 多实例且无 Redis 时，其他实例最多约 60 秒仍按旧预算拦截（来自 LiteLLM 自助文档，待验证） | 部署 Redis；充值/新周期后在界面提示可能有短暂延迟 |
+| 预算变更传播延迟 | 多实例且无 Redis 时，其他实例最多约 60 秒仍按旧预算拦截（来自 LiteLLM 自助文档）；**本项目不存在多实例，无需验证（POC-12 不执行）** | 若未来改为多实例部署，再部署 Redis 并重新验证 |
 | `spend` 是否被意外重置 | 方案依赖 `spend` 只增；若配置了 `budget_duration` 或默认用户参数会破坏 | 不设置 `budget_duration`、`max_internal_user_budget` 的周期；M0 验证；对账任务检测 `spend` 回退并告警 |
 
 ## 10. 里程碑
 
-1. **M0 验证（1–2 天）**：起 LiteLLM 测试实例，验证预算超限拒绝、用户级预算对多 key、daily activity 返回结构；验证"`max_budget` 设为当前 `spend`"能否拒绝请求（`>=` 边界）、恢复后是否立即生效；验证受限管理 key（`allowed_routes`）能否替代 master key 完成后端所需的全部管理调用；验证不设 `budget_duration` 时 `spend` 只增不减、`/user/update` 调整 `max_budget` 不影响 `spend` 且立即生效；验证多实例下预算变更传播延迟；验证用户级 `max_parallel_requests=2` 是否对该用户所有 key 生效；测量请求完成后 `spend` 的记账延迟（决定是否需要启用 `rpm_limit`/`tpm_limit`）；核对 `/model_group/info` 返回的 `max_input_tokens`/`max_output_tokens`/单价与实际开放模型一致，并估算 `safety_reserve` 的实际金额是否可接受；核实 LiteLLM `spend`/模型单价的币种（预期为 USD）；验证 `internal_user_viewer` 角色的用户：其 key 能正常调用模型、无法创建 key（`/key/generate` 被拒）、无法登录 `/ui`；验证 `allowed_routes` 的取值能把 key 限制在模型调用路由内；验证 `GET /key/list` 按 `user_id` 过滤并返回可用于去重的 key 标识。
+1. **M0 验证（1–2 天）**：起 LiteLLM 测试实例，验证预算超限拒绝、用户级预算对多 key、daily activity 返回结构；验证"`max_budget` 设为当前 `spend`"能否拒绝请求（`>=` 边界）、恢复后是否立即生效；验证受限管理 key（`allowed_routes`）能否替代 master key 完成后端所需的全部管理调用；验证不设 `budget_duration` 时 `spend` 只增不减、`/user/update` 调整 `max_budget` 不影响 `spend` 且立即生效；验证多实例下预算变更传播延迟（本项目不存在多实例，无需验证，POC-12 不执行）；验证用户级 `max_parallel_requests=2` 是否对该用户所有 key 生效；测量请求完成后 `spend` 的记账延迟（决定是否需要启用 `rpm_limit`/`tpm_limit`）；核对 `/model_group/info` 返回的 `max_input_tokens`/`max_output_tokens`/单价与实际开放模型一致，并估算 `safety_reserve` 的实际金额是否可接受；核实 LiteLLM `spend`/模型单价的币种（预期为 USD）；验证 `internal_user_viewer` 角色的用户：其 key 能正常调用模型、无法创建 key（`/key/generate` 被拒）、无法登录 `/ui`；验证 `allowed_routes` 的取值能把 key 限制在模型调用路由内；验证 `GET /key/list` 按 `user_id` 过滤并返回可用于去重的 key 标识。
 2. **M1 后端核心**：自建认证（登录、会话、邀请/重置密码）、开户（含首个周期记录）、余额、月度用量、手动充值（钱包）、周期记录与月底结算任务（含最低月费与开通门槛）、月底前站内提醒任务、系统配置、对账停服任务。
 3. **M2 AIMeter 前端（用户自服务界面）**：概览（余额、预计月底扣费）、用量图、key 管理、充值记录、月度账单。
 4. **M3 加固**：低余额阈值通知（站内）、审计、监控告警、限流。
